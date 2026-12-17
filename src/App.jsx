@@ -10,6 +10,9 @@ import {
   baseName, imageFileToEmbeddable, fileToDataUrl, MAX_WARN_BYTES, MAX_STORE_BYTES,
 } from './lib/files.js';
 import { storage } from './lib/storage.js';
+import {
+  extractTextRuns, replaceTextRun, replaceTextLine, groupRunsIntoLines,
+} from './lib/textEdit.js';
 import { Toasts, Modal, Thumb, SignaturePad, DropZone } from './components/ui.jsx';
 
 const TOOLS = [
@@ -72,6 +75,13 @@ export default function App() {
   const [search, setSearch] = useState({ query: '', results: [], done: false });
   const [recent, setRecent] = useState([]);
   const [sessionInfo, setSessionInfo] = useState(null);
+  // genuine existing-text editing (content-stream, not overlay)
+  const [textEditMode, setTextEditMode] = useState(false);
+  const [textEditGrouping, setTextEditGrouping] = useState('run'); // run|line
+  const [textRuns, setTextRuns] = useState([]);
+  const [textRunsError, setTextRunsError] = useState('');
+  const [textRunsLoading, setTextRunsLoading] = useState(false);
+  const [editingText, setEditingText] = useState(null); // {key,runs,text,fontSize,colorHex,align,origFontSize,origColorHex,x,y,widthEstimate}
   const [historyTick, setHistoryTick] = useState(0);
 
   const canvasRef = useRef(null);
@@ -83,6 +93,7 @@ export default function App() {
   const dragRef = useRef(null);
   const quotaWarnedRef = useRef(false);
   const pendingOpenPanelRef = useRef(null);
+  const pendingTextEditRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -160,6 +171,12 @@ export default function App() {
     if (pendingOpenPanelRef.current) {
       setPanel(pendingOpenPanelRef.current);
       pendingOpenPanelRef.current = null;
+    }
+    if (pendingTextEditRef.current) {
+      pendingTextEditRef.current = false;
+      setTextEditMode(true);
+      setPanel('properties');
+      setShowPanel(true);
     }
     if (saveRecent && wasEncrypted) {
       toast('For safety, this password-protected document will NOT be kept in Recent or session auto-save (that would store a decrypted copy in the browser). Export before closing.', 'warn');
@@ -354,6 +371,109 @@ export default function App() {
     .map((a) => ({ ...a, page: a.page - deleted.filter((d) => d < a.page).length }));
   const remapAfterInsert = (at) => (anns) => anns.map((a) => (a.page >= at ? { ...a, page: a.page + 1 } : a));
   const remapAfterReorder = (order) => (anns) => anns.map((a) => ({ ...a, page: order.indexOf(a.page) }));
+
+  // ------------------------------------------- genuine existing-text edit
+  const pageRotated = Boolean(pageSize.rotation && pageSize.rotation % 360 !== 0);
+
+  useEffect(() => {
+    setEditingText(null);
+    if (!textEditMode || !doc || screen !== 'editor') {
+      setTextRuns([]);
+      setTextRunsError('');
+      return undefined;
+    }
+    let cancelled = false;
+    setTextRunsLoading(true);
+    extractTextRuns(doc.bytes, page)
+      .then((runs) => {
+        if (cancelled) return;
+        setTextRuns(runs);
+        setTextRunsError('');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setTextRuns([]);
+        setTextRunsError(err.message || 'Could not detect existing text on this page.');
+      })
+      .finally(() => { if (!cancelled) setTextRunsLoading(false); });
+    return () => { cancelled = true; };
+  }, [textEditMode, doc, page, screen]);
+
+  const textEditItems = useMemo(() => {
+    if (textEditGrouping === 'line') {
+      return groupRunsIntoLines(textRuns).map((line) => ({ ...line, key: line.id }));
+    }
+    return textRuns.map((run) => ({ ...run, key: run.id, runs: [run] }));
+  }, [textRuns, textEditGrouping]);
+
+  const startEditingText = useCallback((item) => {
+    if (!item.editable) {
+      toast(item.reason || 'This text cannot be edited safely.', 'warn');
+      return;
+    }
+    setEditingText({
+      key: item.key,
+      runs: item.runs,
+      text: item.text,
+      fontSize: Math.round(item.fontSize || 12),
+      origFontSize: Math.round(item.fontSize || 12),
+      colorHex: item.runs[0]?.colorHex || '#000000',
+      origColorHex: item.runs[0]?.colorHex || '#000000',
+      align: 'left',
+      x: item.x,
+      y: item.y,
+      widthEstimate: item.widthEstimate || 80,
+    });
+  }, [toast]);
+
+  const applyEditingText = useCallback(async (overrideText) => {
+    if (!doc || !editingText) return false;
+    const newText = overrideText !== undefined ? overrideText : editingText.text;
+    const options = { align: editingText.align };
+    if (editingText.fontSize !== editingText.origFontSize) options.fontSize = editingText.fontSize;
+    if (editingText.colorHex.toLowerCase() !== editingText.origColorHex.toLowerCase()) {
+      options.colorHex = editingText.colorHex;
+    }
+    setBusy('Replacing text in the PDF content stream…');
+    try {
+      const result = editingText.runs.length > 1
+        ? await replaceTextLine(doc.bytes, page, editingText.runs.map((r) => r.id), newText, options)
+        : await replaceTextRun(doc.bytes, page, editingText.runs[0].id, newText, options);
+      pushHistory();
+      setEditingText(null);
+      await replaceWorkingBytes(result.bytes, annotations, null);
+      const methodText = result.method === 'font-swap'
+        ? 'Text replaced in the PDF (font-swap: closest standard font used, see warning). Export to save.'
+        : 'Text replaced in the PDF content stream — the old text is gone, not covered. Export to save.';
+      toast(methodText);
+      result.warnings.forEach((w) => toast(w, 'warn'));
+      return true;
+    } catch (err) {
+      toast(`Text edit failed: ${err.message}`, 'error');
+      return false;
+    } finally {
+      setBusy('');
+    }
+  }, [doc, editingText, page, annotations, pushHistory, replaceWorkingBytes, toast]);
+
+  const onTextRunClick = useCallback(async (item) => {
+    if (editingText && editingText.key !== item.key) {
+      // Apply the current edit first; run ids change after an edit, so the
+      // user clicks the next text again once it has been re-detected.
+      const ok = await applyEditingText();
+      if (ok) toast('Previous edit applied. Click the next text to edit it.');
+      return;
+    }
+    startEditingText(item);
+  }, [editingText, applyEditingText, startEditingText, toast]);
+
+  const toggleTextEditMode = useCallback(() => {
+    setTextEditMode((on) => {
+      if (!on) { setPanel('properties'); setShowPanel(true); }
+      else setEditingText(null);
+      return !on;
+    });
+  }, []);
 
   // ---------------------------------------------------------- annotations
   const addAnnotation = useCallback((ann) => {
@@ -891,10 +1011,78 @@ export default function App() {
 
   const propertiesPanel = (
     <div className="space-y-4 text-sm">
+      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 p-3 space-y-2">
+        <strong>✏️ Edit existing text (genuine).</strong>
+        <p>
+          Turn this on, then click any existing text on the page. The original text operator in the
+          PDF content stream is <strong>replaced</strong> — not covered — so the exported PDF contains
+          the new text as real, selectable text and the old text is gone. Click outside, press Enter,
+          or use Apply; Esc cancels. Undo works. Edit each page, then Export.
+        </p>
+        <button type="button" aria-pressed={textEditMode}
+          className={textEditMode ? 'btn-primary w-full' : 'btn-outline w-full'}
+          onClick={toggleTextEditMode}>
+          {textEditMode ? '✏️ Edit text: ON — click text on the page' : '✏️ Edit existing text'}
+        </button>
+        {textEditMode && (
+          <>
+            <div className="flex gap-2" role="radiogroup" aria-label="Text edit grouping">
+              <button type="button" role="radio" aria-checked={textEditGrouping === 'run'}
+                className={`btn-outline flex-1 ${textEditGrouping === 'run' ? 'ring-2 ring-brand-500' : ''}`}
+                onClick={() => { setTextEditGrouping('run'); setEditingText(null); }}>
+                Text run
+              </button>
+              <button type="button" role="radio" aria-checked={textEditGrouping === 'line'}
+                className={`btn-outline flex-1 ${textEditGrouping === 'line' ? 'ring-2 ring-brand-500' : ''}`}
+                onClick={() => { setTextEditGrouping('line'); setEditingText(null); }}>
+                Whole line
+              </button>
+            </div>
+            {pageRotated && (
+              <p className="text-amber-700 dark:text-amber-300">
+                This page is rotated, so text boxes would not line up. Rotate it back to 0° (Pages panel)
+                before editing text.
+              </p>
+            )}
+            {textRunsLoading && <p>Detecting existing text on page {page + 1}…</p>}
+            {!textRunsLoading && textRunsError && (
+              <p className="text-red-700 dark:text-red-300">{textRunsError}</p>
+            )}
+            {!textRunsLoading && !textRunsError && doc && textRuns.length === 0 && (
+              <div className="space-y-2">
+                <p>
+                  <strong>No embedded text found on this page.</strong> It is probably a scanned image.
+                  OCR can extract its text, but reconstructed text may not perfectly preserve the
+                  original layout.
+                </p>
+                <button type="button" className="btn-outline w-full"
+                  onClick={() => { setPanel('convert'); setShowPanel(true); }}>
+                  Open Convert / OCR panel
+                </button>
+              </div>
+            )}
+            {!textRunsLoading && textRuns.length > 0 && (
+              <p>
+                {textRuns.length} text run(s) detected on page {page + 1}
+                {textRuns.some((r) => !r.editable)
+                  ? ` — ${textRuns.filter((r) => !r.editable).length} cannot be edited safely (amber boxes; click one for the reason).`
+                  : '. Click a blue box to edit it.'}
+              </p>
+            )}
+            <ul className="list-disc pl-5 space-y-1 text-slate-600 dark:text-slate-300">
+              <li>Surrounding text does not reflow like Word — a much longer replacement can overlap following text. Whole-line mode helps.</li>
+              <li>If the original (subset) font cannot write your new characters, the closest standard font is used for that text and you are warned.</li>
+              <li>Bengali/Devanagari/CJK replacement text cannot be written with standard PDF fonts yet — you get a clear error and the document is unchanged.</li>
+              <li>Box widths are approximate; the text position itself is preserved.</li>
+            </ul>
+          </>
+        )}
+      </div>
+
       <div className="rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900 p-3">
-        <strong>Overlay editing — honest note.</strong> Added text, cover-and-replace, stamps and drawings are
-        drawn <em>on top of</em> the original page. The original text underneath is not changed or removed
-        (use <strong>Redact</strong> to permanently remove sensitive content).
+        <strong>Overlay tools — separate from text editing.</strong> Added text, cover-and-replace, stamps
+        and drawings below are drawn <em>on top of</em> the original page. The original text underneath
+        is not changed or removed (use <strong>Redact</strong> to permanently remove sensitive content).
       </div>
 
       <div>
@@ -1517,9 +1705,18 @@ export default function App() {
     else { pendingOpenPanelRef.current = panelId; openInputRef.current?.click(); }
   };
 
+  const openForTextEdit = () => {
+    if (doc) {
+      setScreen('editor'); setTextEditMode(true); setPanel('properties'); setShowPanel(true);
+    } else {
+      pendingTextEditRef.current = true;
+      openInputRef.current?.click();
+    }
+  };
+
   const dashboardCards = [
     { title: 'Open PDF', desc: 'View and read a PDF', icon: '📂', action: () => openInputRef.current?.click() },
-    { title: 'Edit PDF', desc: 'Text, drawings, stamps, signatures (overlay)', icon: '✏️', action: () => openWithPanel('properties') },
+    { title: 'Edit PDF', desc: 'Click existing text and truly replace it, plus overlay tools', icon: '✏️', action: openForTextEdit },
     { title: 'Merge PDF', desc: 'Combine several PDFs into one', icon: '🧩', action: () => setModal({ kind: 'merge' }) },
     { title: 'Split PDF', desc: 'Split by ranges or every N pages', icon: '✂️', action: () => openWithPanel('organize') },
     { title: 'Compress PDF', desc: 'Lossless or raster, sizes shown first', icon: '🗜️', action: () => setModal({ kind: 'compress' }) },
@@ -1658,6 +1855,12 @@ export default function App() {
         <button type="button" className="btn-ghost" title="Back to dashboard" onClick={() => setScreen('home')}>⌂ Home</button>
         <span className="font-medium truncate max-w-44 sm:max-w-64" title={doc.name}>{doc.name}</span>
         <span className="text-xs text-slate-500 hidden md:inline">{doc.pageCount} pg · {formatBytes(doc.bytes.length)}</span>
+        <button type="button" aria-pressed={textEditMode}
+          className={textEditMode ? 'btn-primary' : 'btn-outline'}
+          title="Genuine existing-text editing: click text on the page and replace it in the PDF (not an overlay)"
+          onClick={toggleTextEditMode}>
+          ✏️ Edit text{textEditMode ? ': ON' : ''}
+        </button>
         <span className="flex-1" />
         <button type="button" className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"
           disabled={historyRef.current.undo.length === 0} onClick={undo}>↶</button>
@@ -1714,7 +1917,7 @@ export default function App() {
           {TOOLS.map((t) => (
             <button key={t.id} type="button" title={`${t.label} — ${t.hint}`}
               className={`tool-btn ${tool === t.id ? 'active' : ''}`}
-              onClick={() => { setTool(t.id); setPanel('properties'); setShowPanel(true); }}>
+              onClick={() => { setTool(t.id); setTextEditMode(false); setEditingText(null); setPanel('properties'); setShowPanel(true); }}>
               <span className="text-lg leading-none" aria-hidden="true">{t.icon}</span>
               {t.label}
             </button>
@@ -1736,7 +1939,12 @@ export default function App() {
 
         {/* canvas */}
         <div data-canvas-wrap className="flex-1 overflow-auto p-4">
-          <div className="mx-auto relative shadow-xl bg-white" style={{ width: displayWidth, height: displayHeight }}>
+          <div className="mx-auto relative shadow-xl bg-white" style={{ width: displayWidth, height: displayHeight }}
+            onPointerDown={(e) => {
+              if (textEditMode && editingText && !e.target.closest('[data-text-edit-box],[data-text-run]')) {
+                applyEditingText();
+              }
+            }}>
             <canvas ref={canvasRef} style={{ width: displayWidth, height: displayHeight }} className="block" />
             <svg
               className="absolute inset-0 touch-none"
@@ -1744,7 +1952,10 @@ export default function App() {
               height={displayHeight}
               viewBox={`0 0 ${pageSize.width} ${pageSize.height}`}
               preserveAspectRatio="none"
-              style={{ cursor: tool === 'select' ? 'default' : 'crosshair' }}
+              style={{
+                cursor: tool === 'select' ? 'default' : 'crosshair',
+                pointerEvents: textEditMode ? 'none' : 'auto',
+              }}
               onPointerDown={onOverlayPointerDown}
               onPointerMove={onOverlayPointerMove}
               onPointerUp={onOverlayPointerUp}
@@ -1754,9 +1965,107 @@ export default function App() {
               {showEdits && pageAnnotations.map((a) => renderAnnotation(a))}
               {draft && renderAnnotation(draft, true)}
             </svg>
+
+            {textEditMode && !pageRotated && textEditItems.map((item) => {
+              const left = (item.x / pageSize.width) * 100;
+              const top = ((pageSize.height - item.y - (item.fontSize || 12)) / pageSize.height) * 100;
+              const width = Math.max(((item.widthEstimate || 40) / pageSize.width) * 100, 3);
+              const height = ((1.25 * (item.fontSize || 12)) / pageSize.height) * 100;
+              const isEditing = editingText?.key === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  data-text-run={item.key}
+                  aria-label={item.editable ? `Edit text: ${item.text}` : `Text cannot be edited: ${item.text}`}
+                  title={item.editable ? `Click to edit: ${item.text}` : (item.reason || 'Cannot edit safely')}
+                  className={`absolute z-10 rounded-sm border text-left ${
+                    item.editable
+                      ? 'border-blue-500/70 bg-blue-400/10 hover:bg-blue-400/30'
+                      : 'border-amber-500/80 bg-amber-400/10 hover:bg-amber-400/25 cursor-not-allowed'
+                  } ${isEditing ? 'ring-2 ring-blue-600 bg-blue-400/25' : ''}`}
+                  style={{
+                    left: `${left}%`, top: `${top}%`,
+                    width: `${width}%`, height: `${height}%`,
+                    minWidth: 24, minHeight: 18,
+                  }}
+                  onClick={() => onTextRunClick(item)}
+                >
+                  <span className="sr-only">{item.text}</span>
+                </button>
+              );
+            })}
+
+            {textEditMode && editingText && (
+              <div
+                data-text-edit-box
+                className="absolute z-30 w-[min(360px,92%)] rounded-xl border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-950 shadow-2xl p-3 space-y-2 text-sm"
+                style={{
+                  left: `${Math.min(Math.max((editingText.x / pageSize.width) * 100, 0), 55)}%`,
+                  top: `calc(${((pageSize.height - editingText.y) / pageSize.height) * 100}% + 6px)`,
+                }}
+              >
+                <label className="label" htmlFor="true-text-edit-input">
+                  Edit existing text (replaces it in the PDF)
+                </label>
+                <input
+                  id="true-text-edit-input"
+                  className="input w-full"
+                  value={editingText.text}
+                  autoFocus
+                  onFocus={(e) => e.target.select()}
+                  onChange={(e) => setEditingText({ ...editingText, text: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') { e.preventDefault(); applyEditingText(); }
+                    else if (e.key === 'Escape') { e.preventDefault(); setEditingText(null); }
+                  }}
+                />
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="label" htmlFor="true-text-edit-size">Size (pt)</label>
+                    <input id="true-text-edit-size" type="number" min="4" max="144" className="input"
+                      value={editingText.fontSize}
+                      onChange={(e) => setEditingText({ ...editingText, fontSize: Number(e.target.value) || editingText.origFontSize })} />
+                  </div>
+                  <div>
+                    <label className="label" htmlFor="true-text-edit-color">Colour</label>
+                    <input id="true-text-edit-color" type="color"
+                      className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                      value={editingText.colorHex}
+                      onChange={(e) => setEditingText({ ...editingText, colorHex: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label" htmlFor="true-text-edit-align">Align</label>
+                    <select id="true-text-edit-align" className="input" value={editingText.align}
+                      onChange={(e) => setEditingText({ ...editingText, align: e.target.value })}>
+                      <option value="left">Left</option>
+                      <option value="center">Centre</option>
+                      <option value="right">Right</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="btn-primary" onClick={() => applyEditingText()}>
+                    Apply replacement
+                  </button>
+                  <button type="button" className="btn-danger" title="Delete this text from the PDF"
+                    onClick={() => applyEditingText('')}>
+                    Delete text
+                  </button>
+                  <button type="button" className="btn-ghost" onClick={() => setEditingText(null)}>
+                    Cancel (Esc)
+                  </button>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Enter or clicking outside also applies. Surrounding text will not reflow.
+                </p>
+              </div>
+            )}
           </div>
           <p className="text-center text-xs text-slate-500 dark:text-slate-400 mt-3">
-            Page {page + 1} of {doc.pageCount} · Tool: {TOOLS.find((t) => t.id === tool)?.label}
+            Page {page + 1} of {doc.pageCount} · {textEditMode
+              ? `✏️ Edit existing text (${textEditGrouping === 'line' ? 'whole line' : 'text run'}): ${textRuns.length} run(s) detected`
+              : `Tool: ${TOOLS.find((t) => t.id === tool)?.label}`}
             {annotations.length > 0 ? ` · ${annotations.length} annotation(s) not yet exported` : ''}
             {doc.wasEncrypted ? ' · Not auto-saved (password-protected original)' : ' · Auto-saved to this browser only'}
           </p>
