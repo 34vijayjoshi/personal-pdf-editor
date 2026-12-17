@@ -50,7 +50,19 @@ full-text search with result snippets and jump-to-page, document
 info/metadata viewer, rename-on-export, print (opens the exported PDF in a
 new tab for the browser's print dialog).
 
-**Editing (overlay)** — add text (size, standard-font family, colour,
+**True existing-text editing** — click **✏️ Edit text**, and existing text on
+the page becomes clickable (blue boxes; amber = cannot be edited safely, click
+for the reason). Click a text run — or a whole visual line in Whole-line
+mode — edit it in place, then Apply / Enter / click outside (Esc cancels,
+Delete removes the text). Font size, colour and alignment (left/centre/right,
+approximate) can be changed with the edit. This is genuine content-stream
+editing, not an overlay: the original text-showing operator (`Tj`/`TJ`/`'`/`"`)
+in the page content stream is rewritten, so the exported PDF contains the new
+text as real selectable text and the old text is removed from the file. See
+"How true text editing works" below. Works page by page across multi-page
+documents; undo/redo covers text edits.
+
+**Editing (overlay, separate)** — add text (size, standard-font family, colour,
 alignment), cover-and-replace, highlight, underline, strikethrough, freehand
 draw, rectangle, ellipse, line, arrow, comment notes, insert image
 (JPG/PNG/WebP), signature (draw pad or upload), stamps
@@ -90,12 +102,56 @@ return and delete controls. Files over 25 MB are not stored (you are told).
 Password-protected documents are deliberately **not** auto-saved or kept in
 Recent, because that would store a decrypted copy.
 
+## How true text editing works
+
+`src/lib/textEdit.js` is a pure, Node-testable PDF text-editing engine:
+
+1. **Parse** each page content stream into operators, keeping the raw byte
+   range of every operator. Untouched operators are spliced back
+   byte-identical; only the edited operator is rewritten. Literal strings
+   (escapes/nested parens), hex strings, `TJ` arrays, names, dictionaries and
+   comments are tokenized; inline images (`BI…ID…EI`) are consumed raw and
+   pages containing them are refused for text editing rather than risking
+   corruption.
+2. **Track text state** (`BT/ET`, `Tf`, `Tm`, `Td/TD/T*`, `TL`, `Tc/Tw/Tz`,
+   fill colour, `cm` CTM, `q/Q`) to locate every text-showing operator and
+   its baseline position, font and size.
+3. **Decode** the string through the font's encoding: WinAnsi, `/Differences`
+   glyph names, or the font's `/ToUnicode` CMap (`bfchar`/`bfrange`) — the
+   latter is required for Type0/CID fonts. Runs that cannot be decoded
+   reliably are shown but marked not editable, with the reason.
+4. **Replace** the operator's string, re-encoded in the same font encoding
+   (*in-place*). If the original — usually subset — font cannot encode the
+   new characters but they are WinAnsi-encodable, the closest standard-14
+   font (Helvetica/Times/Courier × bold/italic, guessed from the BaseFont
+   name) is added as a page resource and the operator is wrapped in `Tf`
+   switches (*font-swap*, with a warning; still a genuine replacement, never
+   a cover rectangle). Characters no available encoding supports (e.g.
+   Bengali/Devanagari/CJK) produce a clear error and the document is left
+   unchanged. Empty replacement deletes the text. The result is verified by
+   reloading and re-extracting before it is accepted.
+5. **Whole-line mode** groups runs on the same baseline; the new text goes
+   into the first run and the others are emptied in one load/save (mixed
+   formatting inside the line collapses to the first run's font).
+
 ## Honest limitations (by design — nothing is faked)
 
-- **Overlay editing is not true text editing.** Added text, cover-and-replace,
+- **True text editing is operator editing, not a word processor.**
+  Surrounding text does **not** reflow; a much longer replacement can overlap
+  following text or run off the page, and paragraph reconstruction is not
+  attempted. Whole-line mode is the paragraph-ish workaround. Text inside
+  Form XObjects is not detected. Type3 fonts, Type0/CID fonts without
+  `/ToUnicode`, Symbol/ZapfDingbats without `/ToUnicode`, glyphs with no
+  Unicode mapping, and pages with inline images are marked not editable with
+  a reason instead of silently producing wrong output. Scanned pages have no
+  text operators: the UI says so and offers OCR, warning that reconstruction
+  may not preserve layout. Clickable box widths are estimates for
+  non-standard fonts (positions are exact).
+- **Overlay tools are still overlays.** Added text, cover-and-replace,
   stamps, notes, drawings and signatures are drawn *on top of* the original
   page. Original text glyphs are not modified or removed by covering them;
-  the UI says so where it matters. Use redaction to remove content.
+  the UI says so where it matters. Use **Edit text** to truly replace text,
+  or redaction to remove content.
 - **Redaction is permanent but rasterizes.** Marked pages are rendered at 3×,
   black boxes are painted into the image, and those pages are rebuilt as
   image pages. The hidden content is truly gone — and so is the entire text
@@ -117,12 +173,16 @@ Recent, because that would store a decrypted copy.
   page image is processed locally and is not uploaded. Everything else works
   fully offline after the page loads.
 - **Fonts** for added text are the 8 standard PDF fonts (Helvetica/Times/
-  Courier families). Custom/embedded font upload is not included. Text in
-  scripts those fonts cannot encode (e.g. Devanagari/Bengali) may fail to
-  draw — a bad annotation is skipped rather than failing the whole export.
+  Courier families), and true text editing can only write characters the
+  original font encoding or a standard font supports (Latin/WinAnsi).
+  Custom/embedded Unicode font embedding is not included, so replacement
+  text in scripts like Devanagari/Bengali/CJK is refused with a clear error
+  (document unchanged) rather than silently dropped. A bad overlay annotation
+  in such a script is skipped rather than failing the whole export.
 - **Rotated pages:** overlay coordinates assume the page's unrotated size;
   annotations placed on a page you rotated may export offset. Rotate first,
-  then annotate, and check the export.
+  then annotate, and check the export. True text editing boxes are disabled
+  on rotated pages (rotate back to 0° first) so they cannot mislead.
 - **Multiple downloads** (split parts, all-pages-as-images) download files
   sequentially; browsers may ask permission for multiple downloads.
 - **Deleting stored documents** removes the IndexedDB copy in this browser.
@@ -148,11 +208,13 @@ personal-pdf-editor/
 │   │   └── ui.jsx          # Toasts, Modal, lazy Thumb, SignaturePad, DropZone
 │   └── lib/
 │       ├── pdfOps.js       # PURE pdf-lib operations (no DOM) — Node-testable
+│       ├── textEdit.js     # PURE genuine text editing engine — Node-testable
 │       ├── pdfjs.js        # PDF.js render / text / search / rasterize
 │       ├── storage.js      # IndexedDB recent + session (browser-local)
 │       └── files.js        # download, validation, image preparation
 └── tests/
-    └── pdfOps.test.mjs     # node --test; sample PDFs generated in-test
+    ├── pdfOps.test.mjs     # node --test; sample PDFs generated in-test
+    └── textEdit.test.mjs   # true text editing incl. acceptance test
 ```
 
 Key design points:
@@ -178,8 +240,9 @@ Dev: `vite`, `@vitejs/plugin-react`, `tailwindcss` v3, `postcss`,
 
 ## Tests
 
-`npm test` runs 10 Node tests against `src/lib/pdfOps.js` with
-programmatically generated sample PDFs (no personal documents):
+`npm test` runs 21 Node tests (10 against `src/lib/pdfOps.js`, 11 against
+`src/lib/textEdit.js`) with programmatically generated sample PDFs (no
+personal documents):
 
 1. Coordinate transform (normalized top-left → PDF bottom-left)
 2. Merge page count
@@ -194,8 +257,26 @@ programmatically generated sample PDFs (no personal documents):
 9. Redaction page-rebuild (pure part; the rasterize-and-black-out step uses
    PDF.js canvas rendering and is browser-only)
 10. Password protect/remove round-trip, including wrong-password rejection
+11. **Acceptance:** sample with `Name: Rahul Sharma` / `Age: 25` /
+    `Address: Kolkata` — replace name with `Shubha Karmakar` and age with
+    `22`; new text present, old text absent from the decoded content stream,
+    and PDF.js independently extracts the new selectable text
+12. Content-stream tokenizer (strings/arrays/dicts/comments preserved)
+13. `TJ` arrays, literal-string escapes and hex-string runs edited
+14. Delete text; font-size and colour changes written to the stream
+15. Line grouping; whole-line edit empties the other runs
+16. Encoding decisions: in-place vs font-swap vs unsupported
+17. Font-swap integration (Differences font missing a needed letter)
+18. Unsupported characters (Bengali) throw clearly, document unchanged
+19. Multi-page edit leaves the other page's content stream byte-identical
+20. Image-only (scanned-like) page returns no text runs
+21. Centre alignment shifts the `Tm` operator as expected
 
-Latest run: **10 pass, 0 fail.** `npm run build` succeeds; `dist/` is about
+Latest run: **21 pass, 0 fail.** The acceptance flow was also verified in
+headless Chrome against the built app (upload sample → Edit text → click
+name run → replace → click age run → replace → Export → downloaded PDF
+re-extracted with the new text and no old name; zero page errors).
+`npm run build` succeeds; `dist/` is about
 2.5 MB total, of which the PDF.js worker is ~1.3 MB (loaded in a worker
 thread) and pdf-lib ~0.55 MB (gzip ~0.24 MB).
 

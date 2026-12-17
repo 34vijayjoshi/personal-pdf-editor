@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test tests/pdfOps.test.mjs"
+    "test": "node --test tests/pdfOps.test.mjs tests/textEdit.test.mjs"
   },
   "dependencies": {
     "@cantoo/pdf-lib": "^2.11.1",
