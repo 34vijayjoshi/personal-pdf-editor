@@ -1388,7 +1388,7 @@ export default function App() {
     </div>
   );
 
-  const convertPanel = (
+  const convertPanel = doc && (
     <div className="space-y-5 text-sm">
       <div className="space-y-2">
         <h3 className="font-semibold">This PDF → images</h3>
