@@ -20,7 +20,7 @@ Production build:
 ```bash
 npm run build      # outputs dist/
 npm run preview    # preview the production build locally
-npm test           # Node unit tests for the PDF operations (10 tests)
+npm test           # Node unit tests for the PDF operations (27 tests)
 ```
 
 ### Deploy (any static host)
@@ -78,7 +78,17 @@ merging, or append to the open document).
 
 **Conversion** — images (JPG/PNG/WebP) → PDF; current/all pages → PNG/JPG;
 PDF → text (.txt with per-page headings); optional OCR of the current page
-(Tesseract.js, lazy-loaded).
+(Tesseract.js, lazy-loaded); **OCR whole document → searchable PDF** (every
+page OCR'd with per-page progress, downloaded as page images with an
+invisible selectable/searchable text layer over the words).
+
+**Fill PDF forms** — Forms panel lists the PDF's AcroForm fields (text,
+multiline, checkbox, radio, dropdown, option list; read-only fields shown
+disabled, button/signature fields explained, not faked). Download **filled**
+(fields stay editable) or **flattened** (values baked in, fields removed —
+for submitting). XFA forms are detected and refused with an explanation
+rather than producing a broken file. Overlay annotations are not included
+in form downloads.
 
 **Security & finishing** — AES-256 password-protect the export; remove a
 password when you know it; permanent redaction (see below); diagonal
@@ -86,11 +96,16 @@ watermark (text/opacity/size/colour); page numbers; header/footer;
 metadata editing (title/author/subject/keywords) on export.
 
 **Compression** — (a) lossless resave with object streams, (b) optional
-raster/JPEG recompression with quality + scale sliders. Original vs result
-sizes are shown before download, including when the result is *larger*.
+raster/JPEG recompression with quality + scale sliders, (c) **compress to a
+target size** (under 100/200/500 KB presets or a custom KB value, for portal
+upload limits): lossless is tried first, then raster scale/quality steps
+until under target. Achieved size is shown; success is claimed only when
+actually at/under target, otherwise the smallest achieved size is reported
+as still over. Original vs result sizes are shown before download,
+including when the result is *larger*.
 
 **UX** — light/dark theme (persisted), left tool rail, top toolbar, right
-panel (Edit/Pages/Search/Finish/Security/Convert/Info), responsive layout
+panel (Edit/Pages/Search/Finish/Security/Forms/Convert/Info), responsive layout
 with collapsible panels, toasts, loading overlay, file validation
 (type/empty/large-file warnings, corrupt/encrypted handling), tooltips,
 keyboard shortcuts (Ctrl/Cmd+O open, Ctrl/Cmd+S export, Ctrl/Cmd+Z/Y
@@ -189,7 +204,8 @@ Recent, because that would store a decrypted copy.
   That is not a guaranteed secure erase of the underlying disk data.
 - Very large PDFs (100+ MB / thousands of pages) will be slow; thumbnails
   render lazily, but page operations load the whole file into memory.
-- No form-filling (AcroForm), no multi-tab documents, no batch processing,
+- XFA forms cannot be filled (detected and explained); cryptographic
+  signature fields cannot be signed. No multi-tab documents, no batch processing,
   no cloud sync — intentionally out of scope for a personal local tool.
 
 ## Architecture
@@ -240,8 +256,9 @@ Dev: `vite`, `@vitejs/plugin-react`, `tailwindcss` v3, `postcss`,
 
 ## Tests
 
-`npm test` runs 21 Node tests (10 against `src/lib/pdfOps.js`, 11 against
-`src/lib/textEdit.js`) with programmatically generated sample PDFs (no
+`npm test` runs 27 Node tests (10 against `src/lib/pdfOps.js`, 11 against
+`src/lib/textEdit.js`, 6 against the form/target-size/searchable-PDF
+features in `src/lib/forms.js` + `src/lib/pdfOps.js`) with programmatically generated sample PDFs (no
 personal documents):
 
 1. Coordinate transform (normalized top-left → PDF bottom-left)
@@ -272,7 +289,7 @@ personal documents):
 20. Image-only (scanned-like) page returns no text runs
 21. Centre alignment shifts the `Tm` operator as expected
 
-Latest run: **21 pass, 0 fail.** The acceptance flow was also verified in
+Latest run: **27 pass, 0 fail.** The acceptance flow was also verified in
 headless Chrome against the built app (upload sample → Edit text → click
 name run → replace → click age run → replace → Export → downloaded PDF
 re-extracted with the new text and no old name; zero page errors).
