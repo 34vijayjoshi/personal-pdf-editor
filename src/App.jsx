@@ -14,14 +14,15 @@ import {
   extractTextRuns, replaceTextRun, replaceTextLine, groupRunsIntoLines,
 } from './lib/textEdit.js';
 import { Toasts, Modal, Thumb, SignaturePad, DropZone } from './components/ui.jsx';
+import { listFormFields, fillForm } from './lib/forms.js';
 
 const TOOLS = [
   { id: 'select', label: 'Select', icon: '↖', hint: 'Select, move annotations' },
   { id: 'text', label: 'Add text', icon: 'T', hint: 'Click page, type text (overlay)' },
-  { id: 'cover', label: 'Cover+replace', icon: '▭', hint: 'Drag over old text, type new (overlay — old text stays underneath)' },
+  { id: 'cover', label: 'Cover', icon: '▭', hint: 'Cover+replace: drag over old text, type new (overlay — old text stays underneath; use Edit text for true replacement)' },
   { id: 'highlight', label: 'Highlight', icon: '🖍', hint: 'Drag a translucent highlight box' },
   { id: 'underline', label: 'Underline', icon: 'U̲', hint: 'Drag a line under text' },
-  { id: 'strike', label: 'Strikethrough', icon: 'S̶', hint: 'Drag a line through text' },
+  { id: 'strike', label: 'Strike', icon: 'S̶', hint: 'Strikethrough: drag a line through text' },
   { id: 'draw', label: 'Draw', icon: '✎', hint: 'Freehand drawing' },
   { id: 'rect', label: 'Rectangle', icon: '▢', hint: 'Drag a rectangle' },
   { id: 'ellipse', label: 'Ellipse', icon: '◯', hint: 'Drag an ellipse' },
@@ -102,7 +103,11 @@ export default function App() {
 
   const toast = useCallback((message, kind = 'success') => {
     const id = uid();
-    setToasts((t) => [...t.slice(-4), { id, message, kind }]);
+    setToasts((t) => {
+      // Dedupe identical toasts (replace, don't stack) and cap at 3 visible.
+      const rest = t.filter((x) => !(x.message === message && x.kind === kind));
+      return [...rest.slice(-2), { id, message, kind }];
+    });
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
   }, []);
 
@@ -773,10 +778,36 @@ export default function App() {
   const [splitRanges, setSplitRanges] = useState('');
   const [extractRange, setExtractRange] = useState('');
   const [mergeItems, setMergeItems] = useState([]); // {id,name,bytes,pageCount}
-  const [compressState, setCompressState] = useState({ source: null, lossless: null, raster: null, quality: 0.7, scale: 1.5 });
-  const [convertState, setConvertState] = useState({ imgFormat: 'png', ocrText: '', ocrBusy: false });
+  const [compressState, setCompressState] = useState({ source: null, lossless: null, raster: null, quality: 0.7, scale: 1.5, targetKB: 200, customKB: '', targetResult: null, targetBusy: false });
+  const [convertState, setConvertState] = useState({ imgFormat: 'png', ocrText: '', ocrBusy: false, ocrAllBusy: false, ocrAllProgress: '' });
+  const [formState, setFormState] = useState({ loadedFor: null, fields: null, hasXFA: false, values: {}, loading: false, error: '' });
   const [decryptState, setDecryptState] = useState({ file: null, bytes: null, password: '' });
   const dragPageRef = useRef(null);
+
+  // Load AcroForm fields when the Forms panel is opened for this document.
+  useEffect(() => {
+    if (panel !== 'forms' || !doc || formState.loadedFor === doc.bytes) return;
+    let cancelled = false;
+    setFormState((s) => ({ ...s, loading: true, error: '' }));
+    listFormFields(doc.bytes)
+      .then(({ fields, hasXFA }) => {
+        if (cancelled) return;
+        const values = {};
+        for (const f of fields) values[f.name] = f.value;
+        setFormState({ loadedFor: doc.bytes, fields, hasXFA, values, loading: false, error: '' });
+      })
+      .catch((err) => {
+        if (!cancelled) setFormState((s) => ({ ...s, loadedFor: doc.bytes, fields: [], loading: false, error: err.message }));
+      });
+    return () => { cancelled = true; };
+  }, [panel, doc, formState.loadedFor]);
+
+  const exportFilledForm = (flatten) => runBusy(flatten ? 'Filling and flattening form…' : 'Filling form…', async () => {
+    const { bytes, applied, warnings } = await fillForm(doc.bytes, formState.values, { flatten });
+    downloadBytes(bytes, `${baseName(doc.name)}-${flatten ? 'filled-flat' : 'filled'}.pdf`);
+    toast(`${flatten ? 'Flattened' : 'Filled'} form downloaded (${formatBytes(bytes.length)}, ${applied.length} field(s) set${flatten ? '; fields are now baked in and cannot be edited' : '; fields stay editable'}). Overlay annotations are not included in this download — use Export for those. Your original file was not changed.`);
+    warnings.forEach((w) => toast(w, 'warn'));
+  });
 
   const runBusy = async (label, fn) => {
     setBusy(label);
@@ -824,6 +855,46 @@ export default function App() {
     } finally {
       setBusy('');
       setConvertState((s) => ({ ...s, ocrBusy: false }));
+    }
+  };
+
+  const ocrWholeDocument = async () => {
+    setConvertState((s) => ({ ...s, ocrAllBusy: true, ocrAllProgress: 'Starting OCR…' }));
+    let worker = null;
+    try {
+      toast('OCR: first use downloads the OCR engine + English language data from a CDN. Your pages are processed locally and are NOT uploaded.', 'warn');
+      const Tesseract = (await import('tesseract.js')).default;
+      if (Tesseract.createWorker) {
+        worker = await Tesseract.createWorker('eng', undefined, {
+          logger: (m) => { if (m.status === 'recognizing text') setConvertState((s) => ({ ...s, ocrAllProgress: `${s.ocrAllProgress.split(':')[0]}: ${Math.round(m.progress * 100)}%` })); },
+        });
+      }
+      const pages = [];
+      for (let i = 0; i < doc.pageCount; i += 1) {
+        setConvertState((s) => ({ ...s, ocrAllProgress: `OCR page ${i + 1} of ${doc.pageCount}` }));
+        setBusy(`OCR page ${i + 1} of ${doc.pageCount}…`);
+        const r = await rasterizePage(doc.pdf, i, { scale: 2.5, type: 'image/jpeg', quality: 0.9 });
+        const { data } = worker
+          ? await worker.recognize(r.blob)
+          : await Tesseract.recognize(r.blob, 'eng');
+        const rawWords = data.words?.length
+          ? data.words
+          : (data.blocks || []).flatMap((b) => (b.paragraphs || []).flatMap((pa) => (pa.lines || []).flatMap((l) => l.words || [])));
+        pages.push({
+          bytes: r.bytes, type: 'jpg', width: r.widthPoints, height: r.heightPoints,
+          imageWidth: r.pixelWidth, imageHeight: r.pixelHeight,
+          words: rawWords.map((w) => ({ text: w.text, ...w.bbox })),
+        });
+      }
+      const { bytes, wordsPlaced, wordsSkipped } = await ops.buildSearchablePdf(pages);
+      downloadBytes(bytes, `${baseName(doc.name)}-searchable.pdf`);
+      toast(`Searchable PDF downloaded (${formatBytes(bytes.length)}, ${wordsPlaced} words in the invisible text layer${wordsSkipped ? `, ${wordsSkipped} word(s) skipped because their characters cannot be stored in the standard font` : ''}). Pages are images with searchable text on top. OCR makes mistakes — proofread by searching for key words.`);
+    } catch (err) {
+      toast(`Whole-document OCR failed: ${err.message}. It needs internet the first time to fetch the engine; after that it is cached by your browser.`, 'error');
+    } finally {
+      try { await worker?.terminate(); } catch { /* already gone */ }
+      setBusy('');
+      setConvertState((s) => ({ ...s, ocrAllBusy: false, ocrAllProgress: '' }));
     }
   };
 
@@ -875,6 +946,56 @@ export default function App() {
     }
     const out = await ops.buildImagePdf(pages);
     setCompressState((s) => ({ ...s, raster: out }));
+  });
+
+  const runTargetCompress = () => runBusy('Compressing to target size…', async () => {
+    const src = compressSourceBytes();
+    if (!src) throw new Error('Open a PDF or choose a file first.');
+    const targetKB = compressState.customKB ? Number(compressState.customKB) : compressState.targetKB;
+    if (!targetKB || targetKB < 10) throw new Error('Enter a target of at least 10 KB.');
+    const targetBytes = Math.round(targetKB * 1024);
+    setCompressState((s) => ({ ...s, targetBusy: true, targetResult: null }));
+    try {
+      const results = [];
+      const lossless = await ops.losslessCompress(src);
+      results.push({ kind: 'lossless', size: lossless.length, bytes: lossless });
+      let verdict = ops.evaluateTarget(targetBytes, results);
+      if (!verdict.done) {
+        let pdf = doc && !compressState.source ? doc.pdf : null;
+        if (!pdf) {
+          try { pdf = await loadPdfJs(src); }
+          catch (err) {
+            if (err?.name === 'PasswordException') throw new Error('That PDF is password-protected. Open it in the editor first (enter the password), then compress the open document.');
+            throw err;
+          }
+        }
+        while (!verdict.done) {
+          const attempt = ops.nextTargetAttempt(results);
+          if (!attempt) break;
+          setBusy(`Trying scale ${attempt.scale}×, quality ${Math.round(attempt.quality * 100)}% for under ${targetKB} KB…`);
+          const pages = [];
+          for (let i = 0; i < pdf.numPages; i += 1) {
+            const r = await rasterizePage(pdf, i, { scale: attempt.scale, type: 'image/jpeg', quality: attempt.quality });
+            pages.push({ bytes: r.bytes, type: 'jpg', width: r.widthPoints, height: r.heightPoints });
+          }
+          const out = await ops.buildImagePdf(pages);
+          results.push({ kind: 'raster', size: out.length, bytes: out, ...attempt });
+          verdict = ops.evaluateTarget(targetBytes, results);
+        }
+      }
+      const best = verdict.best;
+      setCompressState((s) => ({
+        ...s, targetBusy: false,
+        targetResult: { bytes: best.bytes, size: best.size, kind: best.kind, scale: best.scale, quality: best.quality, targetKB, success: verdict.success },
+      }));
+      if (verdict.success) {
+        toast(`Target reached: ${formatBytes(best.size)} is under ${targetKB} KB (${best.kind === 'lossless' ? 'lossless — text stays selectable' : 'raster — pages are images, text not selectable'}).`);
+      } else {
+        toast(`Could not get under ${targetKB} KB. Smallest achieved is ${formatBytes(best.size)} — that is still OVER your target, so a portal with a ${targetKB} KB limit would reject it. Try a larger target or fewer pages.`, 'warn');
+      }
+    } finally {
+      setCompressState((s) => ({ ...s, targetBusy: false }));
+    }
   });
 
   const sizeLine = (label, bytes, original) => {
@@ -933,6 +1054,47 @@ export default function App() {
           Raster recompress (text becomes image)
         </button>
         {sizeLine('Raster result', compressState.raster, compressSourceBytes()?.length || 0)}
+      </div>
+      <div className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-2">
+        <h4 className="font-semibold">3. Compress to a target size (portal upload limit)</h4>
+        <p className="text-slate-500 dark:text-slate-400">
+          Tries lossless first (text stays selectable). If that is still too big, it retries as page
+          images at lower scale/quality until under your target — then <strong>text is no longer
+          selectable</strong>. If it cannot reach the target, it says so plainly and shows the smallest size achieved.
+        </p>
+        <div className="flex flex-wrap gap-2 items-center">
+          {[100, 200, 500].map((kb) => (
+            <button key={kb} type="button"
+              className={!compressState.customKB && compressState.targetKB === kb ? 'btn-primary' : 'btn-outline'}
+              onClick={() => setCompressState((st) => ({ ...st, targetKB: kb, customKB: '', targetResult: null }))}>
+              Under {kb} KB
+            </button>
+          ))}
+          <label className="flex items-center gap-1">Custom
+            <input type="number" min="10" className="input w-24" placeholder="KB" aria-label="Custom target KB"
+              value={compressState.customKB}
+              onChange={(e) => setCompressState((st) => ({ ...st, customKB: e.target.value, targetResult: null }))} />
+            KB
+          </label>
+        </div>
+        <button type="button" className="btn-primary" disabled={!compressSourceBytes() || compressState.targetBusy}
+          onClick={runTargetCompress}>
+          {compressState.targetBusy ? 'Trying sizes…' : `Compress to under ${compressState.customKB || compressState.targetKB} KB`}
+        </button>
+        {compressState.targetResult && (
+          <div className={`rounded-xl border p-3 ${compressState.targetResult.success ? 'border-emerald-300 bg-emerald-50 dark:bg-emerald-950/50' : 'border-amber-300 bg-amber-50 dark:bg-amber-950/50'}`}>
+            <p>
+              {compressState.targetResult.success
+                ? <>✅ <strong>{formatBytes(compressState.targetResult.size)}</strong> — under your {compressState.targetResult.targetKB} KB target
+                    ({compressState.targetResult.kind === 'lossless' ? 'lossless, text selectable' : `page images at ${compressState.targetResult.scale}× / ${Math.round(compressState.targetResult.quality * 100)}% quality, text not selectable`}).</>
+                : <>⚠️ Smallest achieved: <strong>{formatBytes(compressState.targetResult.size)}</strong> — still <strong>over</strong> your {compressState.targetResult.targetKB} KB target. Do not upload this where {compressState.targetResult.targetKB} KB is the limit.</>}
+            </p>
+            <button type="button" className="btn-outline mt-2"
+              onClick={() => downloadBytes(compressState.targetResult.bytes, `${baseName(compressSourceName())}-under-${compressState.targetResult.targetKB}kb.pdf`)}>
+              Download this result
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1278,7 +1440,7 @@ export default function App() {
         Drag pages to reorder (or use ← → on a page). Tick pages to select them for extract / delete / rotate.
         Page changes apply to your working copy — export to save; your original file is never overwritten.
       </p>
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-2 gap-3">
         {Array.from({ length: doc.pageCount }, (_, i) => (
           <div
             key={`${i}-${doc.bytes.length}`}
@@ -1293,10 +1455,10 @@ export default function App() {
               order.splice(i, 0, order.splice(from, 1)[0]);
               pageOp((b) => ops.reorderPages(b, order), remapAfterReorder(order), `Moved page ${from + 1} to position ${i + 1}.`);
             }}
-            className={`card p-2 text-center cursor-grab ${i === page ? 'ring-2 ring-brand-500' : ''}`}
+            className={`card p-1.5 text-center cursor-grab min-w-0 overflow-hidden ${i === page ? 'ring-2 ring-brand-500' : ''}`}
           >
-            <button type="button" className="block mx-auto" title={`Go to page ${i + 1}`} onClick={() => setPage(i)}>
-              <Thumb pdf={doc.pdf} pageIndex={i} width={84} className="rounded border border-slate-200 dark:border-slate-800" />
+            <button type="button" className="block mx-auto w-full min-w-0" title={`Go to page ${i + 1}`} onClick={() => setPage(i)}>
+              <Thumb pdf={doc.pdf} pageIndex={i} width={84} className="mx-auto max-w-full h-auto rounded border border-slate-200 dark:border-slate-800" />
             </button>
             <div className="mt-1 font-medium">Page {i + 1}</div>
             <label className="flex items-center justify-center gap-1 text-xs">
@@ -1304,24 +1466,24 @@ export default function App() {
                 onChange={(e) => setOrganizeSel((s) => (e.target.checked ? [...s, i] : s.filter((x) => x !== i)))} />
               Select
             </label>
-            <div className="flex justify-center">
-              <button type="button" className="icon-btn" title="Move page left" aria-label="Move page left" disabled={i === 0}
+            <div className="flex flex-wrap justify-center">
+              <button type="button" className="icon-btn !w-8 !h-8" title="Move page left" aria-label="Move page left" disabled={i === 0}
                 onClick={() => {
                   const order = Array.from({ length: doc.pageCount }, (_, k) => k);
                   [order[i - 1], order[i]] = [order[i], order[i - 1]];
                   pageOp((b) => ops.reorderPages(b, order), remapAfterReorder(order));
                 }}>←</button>
-              <button type="button" className="icon-btn" title="Move page right" aria-label="Move page right" disabled={i === doc.pageCount - 1}
+              <button type="button" className="icon-btn !w-8 !h-8" title="Move page right" aria-label="Move page right" disabled={i === doc.pageCount - 1}
                 onClick={() => {
                   const order = Array.from({ length: doc.pageCount }, (_, k) => k);
                   [order[i + 1], order[i]] = [order[i], order[i + 1]];
                   pageOp((b) => ops.reorderPages(b, order), remapAfterReorder(order));
                 }}>→</button>
-              <button type="button" className="icon-btn" title="Rotate page 90°" aria-label="Rotate page"
+              <button type="button" className="icon-btn !w-8 !h-8" title="Rotate page 90°" aria-label="Rotate page"
                 onClick={() => pageOp((b) => ops.rotatePages(b, [i], 90), null, `Rotated page ${i + 1}.`)}>⟳</button>
-              <button type="button" className="icon-btn" title="Duplicate page" aria-label="Duplicate page"
+              <button type="button" className="icon-btn !w-8 !h-8" title="Duplicate page" aria-label="Duplicate page"
                 onClick={() => pageOp((b) => ops.duplicatePage(b, i), remapAfterInsert(i + 1), `Duplicated page ${i + 1}.`)}>⧉</button>
-              <button type="button" className="icon-btn" title="Delete page" aria-label="Delete page"
+              <button type="button" className="icon-btn !w-8 !h-8" title="Delete page" aria-label="Delete page"
                 onClick={() => setModal({ kind: 'confirm-delete-pages', indices: [i] })}>🗑</button>
             </div>
           </div>
@@ -1627,6 +1789,23 @@ export default function App() {
       </div>
 
       <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2">
+        <h3 className="font-semibold">OCR whole document → searchable PDF</h3>
+        <p className="text-slate-500 dark:text-slate-400">
+          OCRs <strong>all {doc.pageCount} page(s)</strong> and downloads a PDF that looks like your scan but
+          with an invisible, selectable/searchable text layer. English only; accuracy varies, especially on
+          handwriting and poor scans — proofread by searching. <strong>First use downloads the OCR engine and
+          language data from a CDN</strong>; your pages stay on this device. Large documents take a while.
+        </p>
+        <button type="button" className="btn-primary" disabled={convertState.ocrAllBusy || convertState.ocrBusy}
+          onClick={ocrWholeDocument}>
+          {convertState.ocrAllBusy ? (convertState.ocrAllProgress || 'Running OCR…') : `OCR all ${doc.pageCount} pages → searchable PDF`}
+        </button>
+        {convertState.ocrAllBusy && convertState.ocrAllProgress && (
+          <p aria-live="polite">{convertState.ocrAllProgress}</p>
+        )}
+      </div>
+
+      <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2">
         <h3 className="font-semibold">Images → PDF</h3>
         <DropZone accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" multiple onFiles={imagesToPdfFiles}>
           {(open) => <button type="button" className="btn-outline w-full" onClick={open}>Choose JPG / PNG / WebP images…</button>}
@@ -1638,6 +1817,113 @@ export default function App() {
         <h3 className="font-semibold">Compress this PDF</h3>
         {compressPanelBody}
       </div>
+    </div>
+  );
+
+  const formsPanel = doc && (
+    <div className="space-y-4 text-sm">
+      <div>
+        <h3 className="font-semibold">Fill PDF form</h3>
+        <p className="text-slate-500 dark:text-slate-400">
+          Fill the form fields inside this PDF, then download it <strong>filled</strong> (fields stay editable)
+          or <strong>flattened</strong> (values baked in, fields removed — best for submitting).
+          Your original file is never changed.
+        </p>
+      </div>
+      {formState.loading && <p>Reading form fields…</p>}
+      {formState.error && <p className="text-red-600">Could not read form fields: {formState.error}</p>}
+      {!formState.loading && formState.fields && formState.fields.length === 0 && (
+        <p className="rounded-xl bg-slate-100 dark:bg-slate-900 p-3">
+          This PDF has <strong>no fillable form fields</strong>. If it looks like a form, it is probably a
+          printed/scanned form — use Add text (Edit panel) to type over the blanks, or Edit text to change printed text.
+        </p>
+      )}
+      {formState.hasXFA && (
+        <p className="rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 p-3">
+          This is an <strong>XFA form</strong>, which this app cannot fill safely — filling it here would
+          produce a broken file. Use the form provider’s own app or portal for this PDF.
+        </p>
+      )}
+      {formState.fields && formState.fields.length > 0 && (
+        <>
+          <p>{formState.fields.length} field(s) found.</p>
+          <div className="space-y-3">
+            {formState.fields.map((f) => {
+              const setVal = (v) => setFormState((s) => ({ ...s, values: { ...s.values, [f.name]: v } }));
+              const val = formState.values[f.name];
+              return (
+                <div key={f.name} className="space-y-1">
+                  <label className="label" htmlFor={`form-${f.name}`}>{f.name}{f.readOnly ? ' (read-only)' : ''}</label>
+                  {f.type === 'text' && (
+                    f.multiline
+                      ? <textarea id={`form-${f.name}`} className="input" rows={3} disabled={f.readOnly}
+                          maxLength={f.maxLength} value={val || ''} onChange={(e) => setVal(e.target.value)} />
+                      : <input id={`form-${f.name}`} className="input" disabled={f.readOnly}
+                          maxLength={f.maxLength} value={val || ''} onChange={(e) => setVal(e.target.value)} />
+                  )}
+                  {f.type === 'checkbox' && (
+                    <label className="flex items-center gap-2">
+                      <input id={`form-${f.name}`} type="checkbox" disabled={f.readOnly}
+                        checked={!!val} onChange={(e) => setVal(e.target.checked)} /> Tick this box
+                    </label>
+                  )}
+                  {f.type === 'radio' && (
+                    <div className="space-y-1" role="radiogroup" aria-label={f.name}>
+                      {f.options.map((o) => (
+                        <label key={o} className="flex items-center gap-2">
+                          <input type="radio" name={`form-${f.name}`} disabled={f.readOnly}
+                            checked={val === o} onChange={() => setVal(o)} /> {o}
+                        </label>
+                      ))}
+                      <button type="button" className="btn-ghost !px-2 !py-0.5 text-xs" disabled={f.readOnly || !val}
+                        onClick={() => setVal('')}>Clear choice</button>
+                    </div>
+                  )}
+                  {f.type === 'dropdown' && (
+                    f.editable
+                      ? <input id={`form-${f.name}`} className="input" disabled={f.readOnly} value={val || ''}
+                          list={`form-${f.name}-options`} onChange={(e) => setVal(e.target.value)} />
+                      : <select id={`form-${f.name}`} className="input" disabled={f.readOnly} value={val || ''}
+                          onChange={(e) => setVal(e.target.value)}>
+                          <option value="">— choose —</option>
+                          {f.options.map((o) => <option key={o} value={o}>{o}</option>)}
+                        </select>
+                  )}
+                  {f.type === 'dropdown' && f.editable && (
+                    <datalist id={`form-${f.name}-options`}>
+                      {f.options.map((o) => <option key={o} value={o} />)}
+                    </datalist>
+                  )}
+                  {f.type === 'optionlist' && (
+                    <select id={`form-${f.name}`} className="input" disabled={f.readOnly}
+                      multiple={!!f.multiselect} size={Math.min(6, Math.max(2, f.options.length))}
+                      value={f.multiselect ? (Array.isArray(val) ? val : []) : (Array.isArray(val) ? (val[0] || '') : (val || ''))}
+                      onChange={(e) => setVal(f.multiselect
+                        ? [...e.target.selectedOptions].map((o) => o.value)
+                        : [e.target.value])}>
+                      {f.options.map((o) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  )}
+                  {(f.type === 'button' || f.type === 'signature' || f.type === 'unknown') && (
+                    <p className="text-slate-500">
+                      {f.type === 'signature'
+                        ? 'Signature field — cryptographic signing is not supported here. Use the Signature tool (Edit panel) to place a signature image instead; that is a picture, not a digital signature.'
+                        : `This ${f.type} field cannot be filled here and will be left as-is.`}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex flex-wrap gap-2 border-t border-slate-200 dark:border-slate-800 pt-3">
+            <button type="button" className="btn-primary" disabled={formState.hasXFA}
+              onClick={() => exportFilledForm(false)}>Download filled (editable)</button>
+            <button type="button" className="btn-outline" disabled={formState.hasXFA}
+              onClick={() => exportFilledForm(true)}>Download flattened (for submitting)</button>
+          </div>
+          <p className="text-slate-500">Overlay annotations (drawings, stamps) are not included in these downloads — use the top Export button for those.</p>
+        </>
+      )}
     </div>
   );
 
@@ -1686,6 +1972,7 @@ export default function App() {
     ['search', 'Search'],
     ['finish', 'Finish'],
     ['security', 'Security'],
+    ['forms', 'Forms'],
     ['convert', 'Convert'],
     ['info', 'Info'],
   ];
@@ -1695,6 +1982,7 @@ export default function App() {
     search: searchPanel,
     finish: finishPanel,
     security: securityPanel,
+    forms: formsPanel,
     convert: convertPanel,
     info: infoPanel,
   }[panel];
@@ -1719,8 +2007,9 @@ export default function App() {
     { title: 'Edit PDF', desc: 'Click existing text and truly replace it, plus overlay tools', icon: '✏️', action: openForTextEdit },
     { title: 'Merge PDF', desc: 'Combine several PDFs into one', icon: '🧩', action: () => setModal({ kind: 'merge' }) },
     { title: 'Split PDF', desc: 'Split by ranges or every N pages', icon: '✂️', action: () => openWithPanel('organize') },
-    { title: 'Compress PDF', desc: 'Lossless or raster, sizes shown first', icon: '🗜️', action: () => setModal({ kind: 'compress' }) },
-    { title: 'Convert PDF', desc: 'Pages to images, text, OCR, images to PDF', icon: '🔄', action: () => openWithPanel('convert') },
+    { title: 'Compress PDF', desc: 'Lossless, raster, or to a target size like under 200 KB', icon: '🗜️', action: () => setModal({ kind: 'compress' }) },
+    { title: 'Fill Form', desc: 'Fill PDF form fields, download filled or flattened', icon: '📝', action: () => openWithPanel('forms') },
+    { title: 'Convert PDF', desc: 'Pages to images, text, OCR to searchable PDF, images to PDF', icon: '🔄', action: () => openWithPanel('convert') },
     { title: 'Organize Pages', desc: 'Reorder, rotate, delete, extract pages', icon: '🗂️', action: () => openWithPanel('organize') },
     { title: 'Images to PDF', desc: 'JPG / PNG / WebP into one PDF', icon: '🖼️', action: () => setModal({ kind: 'images' }) },
   ];
@@ -1829,7 +2118,7 @@ export default function App() {
             <li>Documents are processed in your browser and never uploaded.</li>
             <li>Recent documents + session auto-save live in this browser&apos;s IndexedDB only — delete them any time.</li>
             <li>Only exception: first OCR use downloads the OCR engine/language files from a CDN; your page image stays on-device.</li>
-            <li>Editing is overlay-based (original text is not rewritten); redaction permanently rasterizes affected pages.</li>
+            <li>Edit text truly replaces existing text in the PDF content stream; overlay tools (draw, stamps, signatures) add on top; redaction permanently rasterizes affected pages.</li>
           </ul>
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn-outline" onClick={() => setModal({ kind: 'confirm-clear-session' })}>
@@ -1913,13 +2202,13 @@ export default function App() {
 
       <div className="flex-1 flex min-h-0 relative">
         {/* left tool rail */}
-        <nav aria-label="Editing tools" className="w-[68px] shrink-0 bg-white dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800 overflow-y-auto p-1.5 space-y-1">
+        <nav aria-label="Editing tools" className="w-20 sm:w-[88px] shrink-0 bg-white dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800 overflow-y-auto overflow-x-hidden p-1.5 space-y-1">
           {TOOLS.map((t) => (
             <button key={t.id} type="button" title={`${t.label} — ${t.hint}`}
               className={`tool-btn ${tool === t.id ? 'active' : ''}`}
               onClick={() => { setTool(t.id); setTextEditMode(false); setEditingText(null); setPanel('properties'); setShowPanel(true); }}>
               <span className="text-lg leading-none" aria-hidden="true">{t.icon}</span>
-              {t.label}
+              <span className="block w-full text-center break-words">{t.label}</span>
             </button>
           ))}
         </nav>
@@ -1938,7 +2227,7 @@ export default function App() {
         )}
 
         {/* canvas */}
-        <div data-canvas-wrap className="flex-1 overflow-auto p-4">
+        <div data-canvas-wrap className="flex-1 min-w-0 min-h-0 overflow-auto p-4">
           <div className="mx-auto relative shadow-xl bg-white" style={{ width: displayWidth, height: displayHeight }}
             onPointerDown={(e) => {
               if (textEditMode && editingText && !e.target.closest('[data-text-edit-box],[data-text-run]')) {
@@ -2062,13 +2351,6 @@ export default function App() {
               </div>
             )}
           </div>
-          <p className="text-center text-xs text-slate-500 dark:text-slate-400 mt-3">
-            Page {page + 1} of {doc.pageCount} · {textEditMode
-              ? `✏️ Edit existing text (${textEditGrouping === 'line' ? 'whole line' : 'text run'}): ${textRuns.length} run(s) detected`
-              : `Tool: ${TOOLS.find((t) => t.id === tool)?.label}`}
-            {annotations.length > 0 ? ` · ${annotations.length} annotation(s) not yet exported` : ''}
-            {doc.wasEncrypted ? ' · Not auto-saved (password-protected original)' : ' · Auto-saved to this browser only'}
-          </p>
         </div>
 
         {/* right panel */}
@@ -2086,10 +2368,19 @@ export default function App() {
               <span className="flex-1" />
               <button type="button" className="icon-btn sm:hidden" aria-label="Close panel" onClick={() => setShowPanel(false)}>✕</button>
             </div>
-            <div className="flex-1 overflow-y-auto p-4">{panelBody}</div>
+            <div className="flex-1 overflow-y-auto p-4 min-w-0 overflow-x-hidden">{panelBody}</div>
           </aside>
         )}
       </div>
+
+      {/* status bar: always fully visible, never inside the scroll area */}
+      <footer className="shrink-0 px-3 py-1.5 bg-white dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 text-center text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+        Page {page + 1} of {doc.pageCount} · {textEditMode
+          ? `✏️ Edit existing text (${textEditGrouping === 'line' ? 'whole line' : 'text run'}): ${textRuns.length} run(s) detected`
+          : `Tool: ${TOOLS.find((t) => t.id === tool)?.label}`}
+        {annotations.length > 0 ? ` · ${annotations.length} annotation(s) not yet exported` : ''}
+        {doc.wasEncrypted ? ' · Not auto-saved (password-protected original)' : ' · Auto-saved to this browser only'}
+      </footer>
     </div>
   );
 

@@ -15,7 +15,7 @@ body { @apply bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 
 .input { @apply w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm outline-none focus:ring-2 focus:ring-brand-500/50; }
 .label { @apply block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1; }
 .card { @apply bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm; }
-.tool-btn { @apply flex flex-col items-center gap-1 w-full py-2 px-1 rounded-xl text-[11px] leading-tight text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800; }
+.tool-btn { @apply flex flex-col items-center gap-1 w-full min-w-0 py-2 px-1 rounded-xl text-[11px] leading-tight text-center break-words text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800; }
 .tool-btn.active { @apply bg-brand-600 text-white hover:bg-brand-600; }
 
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
