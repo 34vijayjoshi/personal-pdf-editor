@@ -529,3 +529,94 @@ export async function applyOverlays(bytes, annotations, options = {}) {
   }
   return doc.save({ useObjectStreams: true });
 }
+
+// ------------------------------------------------- compress to target size
+/** Ordered raster attempts (scale, JPEG quality), sharpest first. Pure. */
+export function targetAttempts() {
+  return [
+    { scale: 2, quality: 0.85 }, { scale: 1.75, quality: 0.8 },
+    { scale: 1.5, quality: 0.75 }, { scale: 1.5, quality: 0.6 },
+    { scale: 1.25, quality: 0.6 }, { scale: 1.25, quality: 0.45 },
+    { scale: 1, quality: 0.5 }, { scale: 1, quality: 0.35 },
+    { scale: 0.75, quality: 0.4 }, { scale: 0.75, quality: 0.25 },
+    { scale: 0.5, quality: 0.3 }, { scale: 0.5, quality: 0.15 },
+  ];
+}
+
+/**
+ * Decide the next step from sizes seen so far. Pure helper.
+ * results: [{kind:'lossless'|'raster', size, scale?, quality?}]
+ * Returns {done, success, best} — success ONLY if best.size <= targetBytes.
+ */
+export function evaluateTarget(targetBytes, results) {
+  if (!results.length) return { done: false, success: false, best: null };
+  const best = results.reduce((a, b) => (b.size < a.size ? b : a));
+  const success = best.size <= targetBytes;
+  const rasterTried = results.filter((r) => r.kind === 'raster').length;
+  const done = success || rasterTried >= targetAttempts().length;
+  return { done, success, best };
+}
+
+/** Next raster attempt not yet tried, or null. Pure. */
+export function nextTargetAttempt(results) {
+  const tried = new Set(results.filter((r) => r.kind === 'raster')
+    .map((r) => `${r.scale}/${r.quality}`));
+  return targetAttempts().find((a) => !tried.has(`${a.scale}/${a.quality}`)) || null;
+}
+
+// ------------------------------------------------------- searchable OCR PDF
+/**
+ * Build a searchable PDF: each page is its scanned image plus an INVISIBLE
+ * text layer (render mode 3) positioned over the words, so the result is
+ * selectable/searchable while looking exactly like the scan.
+ * pages: [{ bytes, type:'jpg'|'png', width, height (points),
+ *           words: [{ text, x0,y0,x1,y1 }] }]  word boxes in PIXELS of the
+ *           rasterized image; imageWidth/imageHeight give that pixel size.
+ * Words with characters Helvetica/WinAnsi cannot encode are skipped and
+ * counted — never silently mangled into wrong text.
+ * Returns { bytes, wordsPlaced, wordsSkipped }.
+ */
+export async function buildSearchablePdf(pages) {
+  if (!pages.length) throw new Error('No pages to build a searchable PDF from.');
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  let wordsPlaced = 0;
+  let wordsSkipped = 0;
+  for (const p of pages) {
+    const embedded = p.type === 'png' ? await doc.embedPng(p.bytes) : await doc.embedJpg(p.bytes);
+    const page = doc.addPage([p.width, p.height]);
+    page.drawImage(embedded, { x: 0, y: 0, width: p.width, height: p.height });
+    const sx = p.width / (p.imageWidth || p.width);
+    const sy = p.height / (p.imageHeight || p.height);
+    for (const w of p.words || []) {
+      const text = String(w.text || '').trim();
+      if (!text) continue;
+      // pdf-lib silently substitutes '?' for unencodable glyphs — refuse instead.
+      if (!/^[\x20-\x7E\xA0-\xFF\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u017D\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u017E\u0178]+$/.test(text)) {
+        wordsSkipped += 1;
+        continue;
+      }
+      const boxW = Math.max(1, (w.x1 - w.x0) * sx);
+      const boxH = Math.max(1, (w.y1 - w.y0) * sy);
+      const size = Math.max(4, boxH * 0.85);
+      try {
+        // Stretch/shrink horizontally so the invisible word covers its box:
+        // selection highlight then matches the printed word.
+        const natural = font.widthOfTextAtSize(text, size);
+        const spacing = text.length > 1
+          ? Math.min(50, Math.max(-size * 0.4, (boxW - natural) / (text.length - 1))) : 0;
+        page.drawText(text, {
+          x: w.x0 * sx,
+          y: p.height - w.y1 * sy,
+          size, font, color: rgb(0, 0, 0),
+          renderMode: 3, // invisible: selectable/searchable, not painted
+          characterSpacing: spacing,
+        });
+        wordsPlaced += 1;
+      } catch {
+        wordsSkipped += 1; // unencodable in WinAnsi (e.g. Bengali) — counted, reported
+      }
+    }
+  }
+  return { bytes: await doc.save({ useObjectStreams: true }), wordsPlaced, wordsSkipped };
+}
