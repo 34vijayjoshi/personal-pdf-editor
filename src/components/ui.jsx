@@ -3,11 +3,11 @@ import { renderPage } from '../lib/pdfjs.js';
 
 export function Toasts({ toasts, dismiss }) {
   return (
-    <div className="fixed bottom-4 right-4 z-[90] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)]">
+    <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-[90] flex flex-col items-center gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none">
       {toasts.map((t) => (
         <div
           key={t.id}
-          className={`toast rounded-xl px-4 py-3 text-sm shadow-lg border ${
+          className={`toast pointer-events-auto w-full rounded-xl px-4 py-3 text-sm shadow-lg border ${
             t.kind === 'error'
               ? 'bg-red-50 dark:bg-red-950 border-red-300 dark:border-red-800 text-red-900 dark:text-red-100'
               : t.kind === 'warn'
@@ -72,9 +72,9 @@ export function Thumb({ pdf, pageIndex, width = 120, className = '' }) {
     return () => { cancelled = true; };
   }, [pdf, pageIndex, width, visible]);
   if (failed) {
-    return <div className={`flex items-center justify-center bg-slate-200 dark:bg-slate-800 text-xs ${className}`} style={{ width, height: width * 1.3 }}>Page {pageIndex + 1}</div>;
+    return <div className={`flex items-center justify-center bg-slate-200 dark:bg-slate-800 text-xs ${className}`} style={{ width, maxWidth: '100%', height: width * 1.3 }}>Page {pageIndex + 1}</div>;
   }
-  return <canvas ref={ref} className={className} style={{ width, height: 'auto', minHeight: width * 1.2, background: '#fff' }} aria-label={`Thumbnail of page ${pageIndex + 1}`} />;
+  return <canvas ref={ref} className={className} style={{ width, maxWidth: '100%', height: 'auto', background: '#fff' }} aria-label={`Thumbnail of page ${pageIndex + 1}`} />;
 }
 
 /** Draw-your-signature pad. Calls onDone(dataUrl) with a transparent PNG. */
